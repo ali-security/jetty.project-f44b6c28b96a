@@ -921,4 +921,79 @@ public class HttpURITest
     {
         assertThrows(IllegalArgumentException.class, () -> HttpURI.from(uri));
     }
+
+    public static Stream<String> confusingAuthorities()
+    {
+        return Stream.of(
+            // a non-port character after the port must not turn the authority into user info
+            "http://host:80#@evil.com/",
+            "http://host:80?@evil.com/",
+            "http://host:80\\@evil.com/",
+            "http://host:80 @evil.com/",
+            "http://user:pass#@evil.com/",
+            "http://user:pass?@evil.com/",
+            "http://user:pass\\@evil.com/",
+            "http://user:pass @evil.com/",
+
+            // a password must be terminated by '@'
+            "http://user:pass",
+            "http://user:pass/path",
+            "http://user:pass:8080/path",
+            "http://host:80%40evil.com/",
+
+            // incomplete or bad percent encoding in the authority
+            "http://user:p%@evil.com/",
+            "http://user:p%4@evil.com/",
+            "http://user:%zz@evil.com/",
+            "http://user%@abc.com/",
+            "http://user%4@abc.com/",
+            "http://host%4:8080/path",
+            "http://host%",
+            "http://host%4",
+
+            // only a single user info is allowed
+            "http://user@host@evil.com/",
+            "http://user:pass@host:pass@evil.com/"
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("confusingAuthorities")
+    public void testConfusingAuthority(String uri)
+    {
+        assertThrows(IllegalArgumentException.class, () -> HttpURI.from(uri));
+    }
+
+    public static Stream<Arguments> validAuthorities()
+    {
+        return Stream.of(
+            Arguments.of("http://host/path", null, "host", -1),
+            Arguments.of("http://host", null, "host", -1),
+            Arguments.of("http://host:8080/path", null, "host", 8080),
+            Arguments.of("http://host:8080", null, "host", 8080),
+            Arguments.of("http://h%41st:8080/path", null, "h%41st", 8080),
+            Arguments.of("http://user@host:8080/path", "user", "host", 8080),
+            Arguments.of("http://user:password@host:8888/path", "user:password", "host", 8888),
+            Arguments.of("http://user:password@host/path", "user:password", "host", -1),
+            Arguments.of("http://user:password@host", "user:password", "host", -1),
+            Arguments.of("http://user:1234@host/path", "user:1234", "host", -1),
+            Arguments.of("http://user:12ab@host/path", "user:12ab", "host", -1),
+            Arguments.of("http://user:pa%20ss@host/path", "user:pa%20ss", "host", -1),
+            Arguments.of("http://user:%41@host/path", "user:%41", "host", -1),
+            Arguments.of("http://us%65r:pass@host/path", "us%65r:pass", "host", -1),
+            Arguments.of("http://user:pass@[::1]:8080/path", "user:pass", "[::1]", 8080),
+            Arguments.of("//user:pass@host/path", "user:pass", "host", -1)
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("validAuthorities")
+    public void testValidAuthority(String input, String user, String host, int port)
+    {
+        HttpURI uri = HttpURI.from(input);
+        assertThat(uri.getUser(), is(user));
+        assertThat(uri.getHost(), is(host));
+        assertThat(uri.getPort(), is(port));
+        assertThat(uri.hasViolation(Violation.USER_INFO), is(user != null));
+    }
 }

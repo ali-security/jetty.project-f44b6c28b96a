@@ -88,6 +88,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -2022,6 +2024,78 @@ public class RequestTest
         assertThat(_connector.getResponse(request), startsWith("HTTP/1.1 200"));
         _connector.getBean(HttpConnectionFactory.class).getHttpConfiguration().setUriCompliance(UriCompliance.UNSAFE);
         assertThat(_connector.getResponse(request), startsWith("HTTP/1.1 200"));
+    }
+
+    public static Stream<Arguments> getUriTests()
+    {
+        // In Jetty 11 LEGACY does not allow Violation.USER_INFO (it does in later releases), so LEGACY
+        // rejects every user info URI with "Deprecated User Info" before the authority is checked
+        // against the Host header. The LEGACY user info expectations of later releases are kept
+        // below with LEGACY plus USER_INFO.
+        UriCompliance legacyUserInfo = UriCompliance.LEGACY.with("LEGACY_USER_INFO", UriCompliance.Violation.USER_INFO);
+        return Stream.of(
+            Arguments.of(UriCompliance.DEFAULT, "/", 200, "local"),
+            Arguments.of(UriCompliance.DEFAULT, "https://local/", 200, "local"),
+            Arguments.of(UriCompliance.DEFAULT, "https://other/", 400, "Mismatched Authority"),
+            Arguments.of(UriCompliance.UNSAFE, "https://other/", 200, "other"),
+            Arguments.of(UriCompliance.DEFAULT, "https://user@local/", 400, "Deprecated User Info"),
+            Arguments.of(UriCompliance.LEGACY, "https://user@local/", 400, "Deprecated User Info"),
+            Arguments.of(legacyUserInfo, "https://user@local/", 200, "local"),
+            Arguments.of(UriCompliance.LEGACY, "https://user@local:port/", 400, "Bad Request"),
+            Arguments.of(legacyUserInfo, "https://user@local:port/", 400, "Bad Request"),
+            Arguments.of(UriCompliance.LEGACY, "https://user@local:8080/", 400, "Deprecated User Info"),
+            Arguments.of(legacyUserInfo, "https://user@local:8080/", 400, "Mismatched Authority"),
+            Arguments.of(UriCompliance.UNSAFE, "https://user@local:8080/", 200, "local:8080"),
+            Arguments.of(UriCompliance.DEFAULT, "https://user:password@local/", 400, "Deprecated User Info"),
+            Arguments.of(UriCompliance.LEGACY, "https://user:password@local/", 400, "Deprecated User Info"),
+            Arguments.of(legacyUserInfo, "https://user:password@local/", 200, "local"),
+            Arguments.of(UriCompliance.DEFAULT, "https://user@other/", 400, "Deprecated User Info"),
+            Arguments.of(UriCompliance.LEGACY, "https://user@other/", 400, "Deprecated User Info"),
+            Arguments.of(legacyUserInfo, "https://user@other/", 400, "Mismatched Authority"),
+            Arguments.of(UriCompliance.DEFAULT, "https://user:password@other/", 400, "Deprecated User Info"),
+            Arguments.of(UriCompliance.LEGACY, "https://user:password@other/", 400, "Deprecated User Info"),
+            Arguments.of(legacyUserInfo, "https://user:password@other/", 400, "Mismatched Authority"),
+            Arguments.of(UriCompliance.UNSAFE, "https://user:password@other/", 200, "other"),
+            // Jetty 11 DEFAULT allows Violation.AMBIGUOUS_PATH_SEPARATOR, so the encoded separator is accepted
+            Arguments.of(UriCompliance.DEFAULT, "/%2F/", 200, "local"),
+            Arguments.of(UriCompliance.UNSAFE, "/%2F/", 200, "local"),
+
+            // a port or password that is not terminated by '@' must not turn the rest of the authority into user info
+            Arguments.of(UriCompliance.UNSAFE, "https://local:80#@other/", 400, "Bad Request"),
+            Arguments.of(UriCompliance.UNSAFE, "https://user:pass?@other/", 400, "Bad Request")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("getUriTests")
+    public void testGETUris(UriCompliance compliance, String uri, int status, String content) throws Exception
+    {
+        HttpConfiguration httpConfiguration = _connector.getBean(HttpConnectionFactory.class).getHttpConfiguration();
+        httpConfiguration.setUriCompliance(compliance);
+        if (compliance == UriCompliance.UNSAFE)
+            httpConfiguration.setHttpCompliance(HttpCompliance.RFC2616_LEGACY);
+
+        _handler._checker = (request, response) ->
+        {
+            String msg = String.format("authority=\"%s\"", ((Request)request).getHttpURI().getAuthority());
+            response.setContentType("text/plain;charset=utf-8");
+            response.getWriter().print(msg);
+            return true;
+        };
+
+        String request = "GET " + uri + " HTTP/1.1\r\n" +
+            "Host: local\r\n" +
+            "Connection: close\r\n" +
+            "\r\n";
+        HttpTester.Response response = HttpTester.parseResponse(_connector.getResponse(request));
+        assertThat(response.getStatus(), is(status));
+        if (content != null)
+        {
+            if (status == 200)
+                assertThat(response.getContent(), is(String.format("authority=\"%s\"", content)));
+            else
+                assertThat(response.getContent(), containsString(content));
+        }
     }
 
     @Test
