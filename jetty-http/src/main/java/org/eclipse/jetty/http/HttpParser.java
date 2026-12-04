@@ -37,11 +37,14 @@ import static org.eclipse.jetty.http.HttpCompliance.Violation;
 import static org.eclipse.jetty.http.HttpCompliance.Violation.CASE_SENSITIVE_FIELD_NAME;
 import static org.eclipse.jetty.http.HttpCompliance.Violation.DUPLICATE_HOST_HEADERS;
 import static org.eclipse.jetty.http.HttpCompliance.Violation.HTTP_0_9;
+import static org.eclipse.jetty.http.HttpCompliance.Violation.LF_CHUNK_TERMINATION;
 import static org.eclipse.jetty.http.HttpCompliance.Violation.MULTIPLE_CONTENT_LENGTHS;
 import static org.eclipse.jetty.http.HttpCompliance.Violation.NO_COLON_AFTER_FIELD_NAME;
 import static org.eclipse.jetty.http.HttpCompliance.Violation.TRANSFER_ENCODING_WITH_CONTENT_LENGTH;
 import static org.eclipse.jetty.http.HttpCompliance.Violation.UNSAFE_HOST_HEADER;
 import static org.eclipse.jetty.http.HttpCompliance.Violation.WHITESPACE_AFTER_FIELD_NAME;
+import static org.eclipse.jetty.http.HttpTokens.EOL_CRLF;
+import static org.eclipse.jetty.http.HttpTokens.EOL_LF;
 
 /**
  * A Parser for 1.0 and 1.1 as defined by RFC7230
@@ -472,8 +475,12 @@ public class HttpParser
                 throw new IllegalCharacterException(_state, t, buffer);
 
             case LF:
-                _cr = false;
-                break;
+                if (_cr)
+                {
+                    _cr = false;
+                    return EOL_CRLF;
+                }
+                return EOL_LF;
 
             case CR:
                 if (_cr)
@@ -662,7 +669,7 @@ public class HttpParser
                             setState(State.SPACE1);
                             break;
 
-                        case LF:
+                        case EOL:
                             throw new BadMessageException("No URI");
 
                         case ALPHA:
@@ -766,7 +773,7 @@ public class HttpParser
                                 throw new BadMessageException("Bad status");
                             break;
 
-                        case LF:
+                        case EOL:
                             _fieldCache.prepare();
                             setState(State.HEADER);
                             _responseHandler.startResponse(_version, _responseStatus, null);
@@ -784,7 +791,7 @@ public class HttpParser
                             setState(State.SPACE2);
                             break;
 
-                        case LF:
+                        case EOL:
                             // HTTP/0.9
                             if (Violation.HTTP_0_9.isAllowedBy(_complianceMode))
                             {
@@ -873,7 +880,7 @@ public class HttpParser
                             }
                             break;
 
-                        case LF:
+                        case EOL:
                             if (_responseHandler != null)
                             {
                                 _fieldCache.prepare();
@@ -900,7 +907,7 @@ public class HttpParser
                 case REQUEST_VERSION:
                     switch (t.getType())
                     {
-                        case LF:
+                        case EOL:
                             if (_version == null)
                             {
                                 _length = _string.length();
@@ -929,7 +936,7 @@ public class HttpParser
                 case REASON:
                     switch (t.getType())
                     {
-                        case LF:
+                        case EOL:
                             String reason = takeString();
                             _fieldCache.prepare();
                             setState(State.HEADER);
@@ -1153,6 +1160,8 @@ public class HttpParser
             HttpTokens.Token t = next(buffer);
             if (t == null)
                 break;
+            if (t == EOL_LF && _state == State.TRAILER)
+                checkViolation(LF_CHUNK_TERMINATION);
 
             switch (_fieldState)
             {
@@ -1182,7 +1191,7 @@ public class HttpParser
                             break;
                         }
 
-                        case LF:
+                        case EOL:
                         {
                             // process previous header
                             if (_state == State.HEADER)
@@ -1392,7 +1401,7 @@ public class HttpParser
                             setState(FieldState.VALUE);
                             break;
 
-                        case LF:
+                        case EOL:
                             _headerString = takeString();
                             _header = HttpHeader.CACHE.get(_headerString);
                             _string.setLength(0);
@@ -1431,7 +1440,7 @@ public class HttpParser
                             setState(FieldState.VALUE);
                             break;
 
-                        case LF:
+                        case EOL:
                             if (NO_COLON_AFTER_FIELD_NAME.isAllowedBy(_complianceMode))
                             {
                                 reportComplianceViolation(NO_COLON_AFTER_FIELD_NAME, "Field " + _headerString);
@@ -1448,7 +1457,7 @@ public class HttpParser
                 case VALUE:
                     switch (t.getType())
                     {
-                        case LF:
+                        case EOL:
                             _string.setLength(0);
                             _valueString = "";
                             _length = -1;
@@ -1479,7 +1488,7 @@ public class HttpParser
                 case IN_VALUE:
                     switch (t.getType())
                     {
-                        case LF:
+                        case EOL:
                             if (_length > 0)
                             {
                                 _valueString = takeString();
@@ -1760,7 +1769,7 @@ public class HttpParser
                     _chunkOffset = 0;
                     switch (t.getType())
                     {
-                        case LF:
+                        case EOL:
                             break;
 
                         case DIGIT:
@@ -1819,8 +1828,10 @@ public class HttpParser
                         break;
 
                     // We must be exactly on a line-terminator after consuming the chunk.
-                    if (t.getType() != HttpTokens.Type.LF)
+                    if (t.getType() != HttpTokens.Type.EOL)
                         throw new IllegalCharacterException(_state, t, buffer);
+                    if (t == EOL_LF)
+                        checkViolation(LF_CHUNK_TERMINATION);
                     setState(State.CHUNKED_CONTENT);
                     break;
                 }
@@ -1851,7 +1862,7 @@ public class HttpParser
             switch (_chunkSizeState)
             {
                 case SIZE:
-                    if (t.getType() == HttpTokens.Type.LF)
+                    if (t.getType() == HttpTokens.Type.EOL)
                     {
                         if (chunkSizeEnd(t))
                             return true;
@@ -1889,7 +1900,7 @@ public class HttpParser
                     break;
 
                 case EXT_NAME:
-                    if (t.getType() == HttpTokens.Type.LF)
+                    if (t.getType() == HttpTokens.Type.EOL)
                     {
                         if (chunkSizeEnd(t))
                             return true;
@@ -1938,7 +1949,7 @@ public class HttpParser
                     break;
 
                 case EXT_VALUE:
-                    if (t.getType() == HttpTokens.Type.LF)
+                    if (t.getType() == HttpTokens.Type.EOL)
                     {
                         if (chunkSizeEnd(t))
                             return true;
@@ -1952,7 +1963,7 @@ public class HttpParser
                     break;
 
                 case EXT_VALUE_CLOSE_QUOTE:
-                    if (t.getType() == HttpTokens.Type.LF)
+                    if (t.getType() == HttpTokens.Type.EOL)
                     {
                         if (chunkSizeEnd(t))
                             return true;
@@ -1971,6 +1982,8 @@ public class HttpParser
 
     private boolean chunkSizeEnd(HttpTokens.Token t)
     {
+        if (t == EOL_LF)
+            checkViolation(LF_CHUNK_TERMINATION);
         setChunkSizeState(ChunkSizeState.SIZE);
         _chunkSizeDigits = 0;
         if (_chunkLength == 0)

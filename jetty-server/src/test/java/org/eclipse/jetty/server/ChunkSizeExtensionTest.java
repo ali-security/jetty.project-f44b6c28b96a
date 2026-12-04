@@ -400,4 +400,48 @@ public class ChunkSizeExtensionTest
         assertThat(_handler.getURIs(), contains("/"));
         assertThat(output, not(containsString("/smuggled")));
     }
+
+    public static Stream<String> lfTerminatedChunkedContent()
+    {
+        StringBuilder data = new StringBuilder();
+        for (int i = 0; i < 0x3D; i++)
+        {
+            data.append('A');
+        }
+        return Stream.of(
+            "3D;!\n" + data + "\r\n0\r\n\r\n", // LF terminated chunk extension
+            "2\nXX\r\n0\r\n\r\n", // LF terminated chunk size
+            "2;ext=val\nXX\r\n0\r\n\r\n", // LF terminated chunk extension value
+            "2;ext=\"val\"\nXX\r\n0\r\n\r\n", // LF terminated quoted chunk extension value
+            "2\r\nXX\n0\r\n\r\n", // LF terminated chunk data
+            "2\r\nXX\r\n0\n\r\n", // LF terminated last chunk
+            "2\r\nXX\r\n0\r\nTrailer: value\n\r\n", // LF terminated trailer field
+            "2\r\nXX\r\n0\r\n\n" // LF terminated trailer section
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("lfTerminatedChunkedContent")
+    public void testLFTerminatedChunkDoesNotSmuggleRequest(String content) throws Exception
+    {
+        String request =
+            "POST / HTTP/1.1\r\n" +
+            "Host: localhost\r\n" +
+            "Transfer-Encoding: chunked\r\n" +
+            "\r\n" +
+            content +
+            "GET /smuggled HTTP/1.1\r\n" +
+            "Host: localhost\r\n" +
+            "\r\n";
+
+        LocalEndPoint endPoint = _connector.executeRequest(request);
+        endPoint.waitUntilClosedOrIdleFor(1, TimeUnit.SECONDS);
+        String output = endPoint.takeOutputString();
+
+        HttpTester.Response response = HttpTester.parseResponse(output);
+        assertThat(response.getStatus(), equalTo(HttpStatus.BAD_REQUEST_400));
+        assertThat(response.getContent(), containsString("Early EOF"));
+        assertThat(_handler.getURIs(), contains("/"));
+        assertThat(output, not(containsString("/smuggled")));
+    }
 }

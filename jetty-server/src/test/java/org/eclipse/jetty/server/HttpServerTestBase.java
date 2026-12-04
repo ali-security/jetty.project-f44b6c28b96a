@@ -772,7 +772,7 @@ public abstract class HttpServerTestBase extends HttpServerTestFixture
             Thread.sleep(50);
             os.write((
                 "a\r\n" +
-                    "123456890\r\n"
+                    "1234567890\r\n"
             ).getBytes());
             os.flush();
 

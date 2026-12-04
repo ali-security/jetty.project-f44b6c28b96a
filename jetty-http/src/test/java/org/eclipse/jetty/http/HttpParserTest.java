@@ -41,6 +41,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
@@ -1301,6 +1302,118 @@ public class HttpParserTest
         assertFalse(_contentCompleted);
         assertFalse(_messageCompleted);
         assertTrue(_early);
+    }
+
+    public static Stream<String> lfTerminatedChunkedContent()
+    {
+        return Stream.of(
+            "a\n0123456789\r\n0\r\n\r\n", // LF after chunk size
+            "a;ext\n0123456789\r\n0\r\n\r\n", // LF after chunk extension name
+            "a;!\n0123456789\r\n0\r\n\r\n", // LF after chunk extension name of a tchar
+            "a;ext=val\n0123456789\r\n0\r\n\r\n", // LF after chunk extension value
+            "a;ext=\"val\"\n0123456789\r\n0\r\n\r\n", // LF after quoted chunk extension value
+            "a\r\n0123456789\n0\r\n\r\n", // LF after chunk data
+            "a\r\n0123456789\r\n0\n\r\n", // LF after last chunk size
+            "a\r\n0123456789\r\n0;ext\n\r\n", // LF after last chunk extension
+            "a\r\n0123456789\r\n0\r\nTrailer: value\n\r\n", // LF after trailer field
+            "a\r\n0123456789\r\n0\r\nAccept-Encoding: gzip\n\r\n", // LF after cached trailer field
+            "a\r\n0123456789\r\n0\r\n\n" // LF after trailer section
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("lfTerminatedChunkedContent")
+    public void testLFTerminatedChunkDoesNotSmuggleRequest(String content)
+    {
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST /chunk HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                content +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+        parseAll(parser, buffer);
+
+        assertEquals("POST", _methodOrVersion);
+        assertEquals("/chunk", _uriOrStatus);
+        assertTrue(_headerCompleted);
+        assertFalse(_messageCompleted);
+        assertTrue(_early);
+        assertTrue(parser.isState(State.CLOSE));
+        assertThat(_complianceViolation, empty());
+
+        // Nothing more can be parsed from this connection.
+        parser.reset();
+        assertFalse(parser.isState(State.START));
+    }
+
+    @Test
+    public void testLFTerminatedChunkExtensionDoesNotSmuggleRequest()
+    {
+        // The chunk extension of the chunk size line is terminated by LF only, so the
+        // chunk data must not be read and the following request must not be parsed.
+        StringBuilder data = new StringBuilder();
+        for (int i = 0; i < 0x3D; i++)
+        {
+            data.append('A');
+        }
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST / HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "3D;!\n" +
+                data + "\r\n" +
+                "0\r\n" +
+                "\r\n" +
+                "GET /smuggled HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "\r\n");
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler);
+        parseAll(parser, buffer);
+
+        assertEquals("POST", _methodOrVersion);
+        assertEquals("/", _uriOrStatus);
+        assertTrue(_headerCompleted);
+        assertNull(_content);
+        assertFalse(_contentCompleted);
+        assertFalse(_messageCompleted);
+        assertTrue(_early);
+        assertTrue(parser.isState(State.CLOSE));
+
+        // Nothing more can be parsed from this connection.
+        parser.reset();
+        assertFalse(parser.isState(State.START));
+    }
+
+    @ParameterizedTest
+    @MethodSource("lfTerminatedChunkedContent")
+    public void testLFTerminatedChunkAllowedByLegacyCompliance(String content)
+    {
+        ByteBuffer buffer = BufferUtil.toBuffer(
+            "POST /chunk HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                content);
+        HttpParser.RequestHandler handler = new Handler();
+        HttpParser parser = new HttpParser(handler, HttpCompliance.RFC7230_LEGACY);
+        parseAll(parser, buffer);
+
+        assertEquals("POST", _methodOrVersion);
+        assertEquals("/chunk", _uriOrStatus);
+        assertTrue(_headerCompleted);
+        assertEquals("0123456789", _content);
+        assertTrue(_contentCompleted);
+        assertTrue(_messageCompleted);
+        assertNull(_bad);
+        assertFalse(_early);
+        assertThat(_complianceViolation, hasItem(HttpCompliance.Violation.LF_CHUNK_TERMINATION));
     }
 
     @ParameterizedTest
