@@ -13,6 +13,7 @@
 
 package org.eclipse.jetty.http;
 
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Collection;
@@ -559,6 +560,90 @@ public interface HttpURI
             return c < __unreservedPctEncodedSubDelims.length && __unreservedPctEncodedSubDelims[c];
         }
 
+        private static boolean isValidScheme(String scheme)
+        {
+            if (scheme == null || scheme.isEmpty())
+                return false;
+
+            //  scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+            for (int i = 0; i < scheme.length(); i++)
+            {
+                char c = scheme.charAt(i);
+                if (!(c >= 'a' && c <= 'z' ||
+                    c >= 'A' && c <= 'Z' ||
+                    (i > 0 && (c >= '0' && c <= '9' ||
+                        c == '.' ||
+                        c == '+' ||
+                        c == '-'))))
+                    return false;
+            }
+            return true;
+        }
+
+        /**
+         * Validate the scheme.
+         *
+         * @param scheme The scheme to validate
+         * @return The scheme
+         * @throws IllegalArgumentException If the scheme is not valid
+         */
+        private static String validateScheme(String scheme)
+        {
+            if (!isValidScheme(scheme))
+                throw new IllegalArgumentException("Bad scheme");
+            return scheme;
+        }
+
+        /**
+         * Validate an IPv6 (or IPv4 mapped IPv6) address literal.
+         * @param inetAddress the address to validate
+         * @throws IllegalArgumentException if the address is not valid
+         */
+        private static void validateInetAddress(String inetAddress)
+        {
+            // Only IPv6 literals are expected, which always contain a ':'.
+            // Anything else is rejected without being passed to the resolver,
+            // so that it cannot trigger a host name lookup.
+            if (inetAddress.indexOf(':') < 0)
+                throw new IllegalArgumentException("Bad [IPv6] address: " + inetAddress);
+            try
+            {
+                InetAddress.getByName(inetAddress);
+            }
+            catch (Throwable e)
+            {
+                throw new IllegalArgumentException("Bad [IPv6] address: " + inetAddress, e);
+            }
+        }
+
+        /**
+         * Check if a URI is only an authority (e.g. {@code 127.0.0.1:8080} or {@code [::1]:8080}),
+         * as used by the request target of a CONNECT request, rather than a scheme followed by a path.
+         * @param uri the URI to check
+         * @return true if the URI has no path, query, fragment or user info and the characters
+         * before the first ':' cannot be a scheme.
+         */
+        private static boolean isAuthorityForm(String uri)
+        {
+            int colon = uri.indexOf(':');
+            if (colon <= 0)
+                return false;
+            for (int i = 0; i < uri.length(); i++)
+            {
+                switch (uri.charAt(i))
+                {
+                    case '/':
+                    case '?':
+                    case '#':
+                    case '@':
+                        return false;
+                    default:
+                        break;
+                }
+            }
+            return !isValidScheme(uri.substring(0, colon));
+        }
+
         static
         {
             // Establish allowed and disallowed characters per the path rules of
@@ -656,7 +741,9 @@ public interface HttpURI
         private Mutable(String uri)
         {
             _port = -1;
-            parse(State.START, uri);
+            // An authority-form URI (e.g. "127.0.0.1:8080" or "[::1]:8080", as used for CONNECT)
+            // does not start with a valid scheme, so it is parsed as an authority.
+            parse(isAuthorityForm(uri) ? State.HOST : State.START, uri);
         }
 
         private Mutable(URI uri)
@@ -1078,7 +1165,8 @@ public interface HttpURI
                         switch (c)
                         {
                             case '/':
-                                mark = i;
+                                pathMark = mark = i;
+                                segment = mark + 1;
                                 state = State.HOST_OR_PATH;
                                 break;
                             case ';':
@@ -1116,6 +1204,8 @@ public interface HttpURI
                                 pathMark = segment = i;
                                 state = State.PATH;
                                 break;
+                            case ':':
+                                throw new IllegalArgumentException("Bad Scheme");
                             default:
                                 mark = i;
                                 if (_scheme == null)
@@ -1136,7 +1226,7 @@ public interface HttpURI
                         {
                             case ':':
                                 // must have been a scheme
-                                _scheme = uri.substring(mark, i);
+                                _scheme = validateScheme(uri.substring(mark, i));
                                 // Start again with scheme set
                                 state = State.START;
                                 break;
@@ -1270,23 +1360,38 @@ public interface HttpURI
                             case '/':
                                 throw new IllegalArgumentException("No closing ']' for ipv6 in " + uri);
                             case ']':
-                                c = uri.charAt(++i);
-                                _host = uri.substring(mark, i);
+                                i++;
+                                String host = uri.substring(mark, i);
+                                validateInetAddress(host);
+                                _host = host;
+                                if (i == end)
+                                {
+                                    // The IP literal ends the URI, so there is no port nor path.
+                                    mark = i;
+                                    state = State.HOST;
+                                    break;
+                                }
+                                c = uri.charAt(i);
                                 if (c == ':')
                                 {
                                     mark = i + 1;
                                     state = State.PORT;
                                 }
-                                else
+                                else if (c == '/')
                                 {
                                     pathMark = mark = i;
+                                    segment = mark + 1;
                                     state = State.PATH;
+                                }
+                                else
+                                {
+                                    throw new IllegalArgumentException("Bad authority");
                                 }
                                 break;
                             case ':':
                                 break;
                             default:
-                                if (!isHexDigit(c))
+                                if (!isHexDigit(c) && c != '.')
                                     throw new IllegalArgumentException("Bad authority");
                                 break;
                         }
@@ -1475,6 +1580,7 @@ public interface HttpURI
                     break;
                 case SCHEME_OR_PATH:
                 case HOST_OR_PATH:
+                    checkSegment(uri, segment, end, false);
                     _path = uri.substring(mark, end);
                     break;
                 case HOST:

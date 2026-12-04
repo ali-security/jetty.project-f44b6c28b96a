@@ -519,7 +519,12 @@ public class HttpGenerator
     {
         header.put(StringUtil.getBytes(request.getMethod()));
         header.put((byte)' ');
-        header.put(StringUtil.getBytes(request.getURIString()));
+        HttpURI uri = request.getURI();
+        // The request-target of a CONNECT request is the authority-form (host:port)
+        if (HttpMethod.CONNECT.is(request.getMethod()) && uri != null && uri.hasAuthority())
+            header.put(StringUtil.getBytes(uri.getAuthority()));
+        else
+            header.put(StringUtil.getBytes(request.getURIString()));
         header.put((byte)' ');
         header.put(request.getHttpVersion().toBytes());
         header.put(HttpTokens.CRLF);
