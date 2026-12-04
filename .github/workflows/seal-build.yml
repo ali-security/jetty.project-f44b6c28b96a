@@ -1,0 +1,166 @@
+name: Seal Build
+
+# Authored for the ali-security fork: upstream Jetty 11.0.x builds and tests on
+# Jenkins only (Jenkinsfile: `mvn -Pci clean install` on jdk11/jdk17/jdk21) and
+# ships no GitHub Actions workflow that builds or tests. This mirrors that
+# matrix, scoped to jetty-http plus the modules that exercise its code.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  MAVEN_VERSION: 3.9.11
+  MAVEN_OPTS: -Xms2g -Xmx4g -Djava.awt.headless=true
+  # jetty-http is the published artifact; jetty-util/jetty-io/jetty-server/
+  # jetty-client carry or exercise the HTTP parser/URI code paths
+  # (URIUtil, HttpConnectionTest, NcsaRequestLogTest, HttpSenderOverHTTP).
+  MODULES: jetty-util,jetty-io,jetty-http,jetty-server,jetty-client
+  # -Pci = the Jenkins profile (excludedGroups external,large-disk-resource,
+  # stress,slow,flaky + env=ci). Gates (style, licence, enforcer, static
+  # analysis, coverage) skipped; they run no tests.
+  MVN_ARGS: >-
+    -Pci -V -B -e -ntp
+    -Dcheckstyle.skip=true
+    -Dspotless.skip=true -Dspotless.check.skip=true -Dspotless.apply.skip=true
+    -Dlicense.skip=true
+    -Denforcer.skip=true
+    -Dspotbugs.skip=true
+    -Djacoco.skip=true
+    -Dmaven.javadoc.skip=true
+    -Dmaven.source.skip=true
+    -Dgpg.skip=true
+
+jobs:
+  build:
+    name: Build / Test - JDK${{ matrix.java }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '11', '17', '21' ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${MAVEN_VERSION}/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ~
+
+      - name: Put Maven on PATH
+        run: echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build (install, tests skipped)
+        run: mvn $MVN_ARGS clean install -pl "$MODULES" -am -DskipTests
+
+      - name: Test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn $MVN_ARGS test -pl "$MODULES" --fail-at-end \
+              -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn $MVN_ARGS test -pl "$MODULES" --fail-at-end
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: python
+        run: |
+          import glob, os, re, xml.etree.ElementTree as ET
+          from collections import OrderedDict
+          # Explanations for skips whose JUnit message is uninformative.
+          NOTES = {
+              "LazyListTest": "assumeTrue(STRICT) guard; LazyListTest.STRICT is a false constant upstream, so strict-mode cases never run",
+              "testCharsetViaSystemProperty": "@EnabledIfSystemProperty(named=org.eclipse.jetty.util.UrlEncoding.charset, matches=\\p{Alnum}) can never match a charset name, so upstream never runs it",
+          }
+          def assume_line(mod, cls, name):
+              # Print the assume*()/@Disabled guard that skipped a case, so the
+              # skip reason is visible (JUnit only reports "assumption is not true").
+              path = os.path.join(mod, "src/test/java", cls.split("$")[0].replace(".", "/") + ".java")
+              meth = re.split(r"[(\[]", name)[0]
+              try:
+                  lines = open(path, encoding="utf-8").read().splitlines()
+              except OSError:
+                  return "source not found"
+              for i, l in enumerate(lines):
+                  if re.search(r"\bvoid\s+" + re.escape(meth) + r"\s*\(", l):
+                      for j in range(max(0, i - 6), min(i + 40, len(lines))):
+                          if "assume" in lines[j] or "@Disabled" in lines[j] or "@Enabled" in lines[j]:
+                              return f"{os.path.basename(path)}:{j + 1}: {lines[j].strip()}"
+                      break
+              return "no assume*()/@Disabled line found near method"
+          mods = os.environ["MODULES"].split(",")
+          gt = gf = ge = gs = 0
+          groups = OrderedDict()
+          for m in mods:
+              t = f = e = s = 0
+              for p in sorted(glob.glob(f"{m}/target/surefire-reports/TEST-*.xml")):
+                  try:
+                      root = ET.parse(p).getroot()
+                  except Exception as ex:
+                      print(f"WARN cannot parse {p}: {ex}")
+                      continue
+                  for tc in root.iter("testcase"):
+                      t += 1
+                      if tc.find("failure") is not None:
+                          f += 1
+                      elif tc.find("error") is not None:
+                          e += 1
+                      else:
+                          sk = tc.find("skipped")
+                          if sk is not None:
+                              s += 1
+                              cls = tc.get("classname") or ""
+                              name = tc.get("name") or ""
+                              meth = re.split(r"[(\[]", name)[0]
+                              lines = (sk.get("message") or (sk.text or "")).strip().splitlines()
+                              reason = (lines[0] if lines else "no message (@Disabled / assumption)")[:200]
+                              if "assumption" in reason.lower() or "no message" in reason:
+                                  reason += " | guard: " + assume_line(m, cls, name)
+                              for k, v in NOTES.items():
+                                  if k in cls or k == meth:
+                                      reason += " | note: " + v
+                              key = (m, cls.split(".")[-1], meth, reason)
+                              groups[key] = groups.get(key, 0) + 1
+              passed = t - f - e - s
+              print(f"MODULE {m}: tests={t} passed={passed} failures={f} errors={e} skipped={s}")
+              gt += t; gf += f; ge += e; gs += s
+          print(f"SKIPPED TESTS ({gs} cases in {len(groups)} groups):")
+          for (m, c, meth, reason), n in groups.items():
+              print(f"  SKIPPED {m} :: {c}#{meth} x{n} :: {reason}")
+          print(f"TOTAL: tests={gt} passed={gt - gf - ge - gs} failures={gf} errors={ge} skipped={gs}")
+
+      - name: Upload jetty-http artifacts
+        if: matrix.java == '17'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jetty-http-jars
+          path: |
+            jetty-http/target/jetty-http-*.jar
+            !jetty-http/target/*-sources.jar
+            !jetty-http/target/*-javadoc.jar
+            !jetty-http/target/*-tests.jar
+          if-no-files-found: error

@@ -434,6 +434,13 @@ public class FileBufferedResponseHandlerTest
         if (!OS.WINDOWS.isCurrentOs())
         {
             assertTrue(_disposeLatch.await(5, TimeUnit.SECONDS));
+            // The latch can trip on the pre-reset file's dispose while the
+            // post-write file's dispose is still in flight; poll briefly.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (getNumFiles() != 0 && System.nanoTime() < deadline)
+            {
+                Thread.sleep(50);
+            }
             assertThat(getNumFiles(), is(0));
         }
     }
